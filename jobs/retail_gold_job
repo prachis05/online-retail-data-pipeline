@@ -1,0 +1,203 @@
+"""
+retail_gold_job.py  --  Glue (PySpark + Spark SQL) job: clean/ -> gold/ star schema
+
+Reads the cleaned Parquet and writes five tables:
+  gold/dim_date/   gold/dim_product/   gold/dim_customer/   gold/dim_country/
+  gold/fact_sales/ (partitioned by invoice_year, invoice_month)
+
+Job parameters:
+  --clean_path   s3://<bucket>/clean/
+  --gold_path    s3://<bucket>/gold/
+"""
+import sys
+import json
+
+from pyspark.context import SparkContext
+from pyspark.sql import functions as F
+from awsglue.context import GlueContext
+from awsglue.job import Job
+from awsglue.utils import getResolvedOptions
+
+# ---------------------------------------------------------------- setup
+args = getResolvedOptions(sys.argv, ["JOB_NAME", "clean_path", "gold_path"])
+
+sc = SparkContext()
+glue_context = GlueContext(sc)
+spark = glue_context.spark_session
+job = Job(glue_context)
+job.init(args["JOB_NAME"], args)
+
+print(json.dumps({"message": "gold_job_started", **args}))
+
+spark.conf.set("spark.sql.ansi.enabled", "false")
+gold = args["gold_path"].rstrip("/") + "/"
+
+# ---------------------------------------------------------------- 1. read
+clean = spark.read.parquet(args["clean_path"])
+clean.createOrReplaceTempView("clean_sales")
+
+rows_clean = clean.count()
+if rows_clean == 0:
+    raise ValueError("clean/ is empty: run the clean job first")
+
+
+def build(name, sql, small=False):
+    """Run SQL, cache the result and register it as a temp view.
+
+    Caching the dimensions guarantees the keys written to gold/dim_* are the
+    SAME keys the fact table joins to (no recomputation in between).
+    """
+    df = spark.sql(sql)
+    if small:
+        df = df.coalesce(1)          # tiny table: write ONE file, not many
+    df = df.cache()
+    df.createOrReplaceTempView(name)
+    return df
+
+
+# --------------------------------------------------------------- 2. dimensions
+# dim_product: one row per stock_code. A stock_code can appear with several
+# description spellings, so keep the most frequent non-null one.
+dim_product = build("dim_product", """
+    SELECT ROW_NUMBER() OVER (ORDER BY stock_code) AS product_key,
+           stock_code,
+           description
+    FROM (
+        SELECT stock_code, description,
+               ROW_NUMBER() OVER (
+                   PARTITION BY stock_code
+                   ORDER BY CASE WHEN description IS NULL THEN 1 ELSE 0 END,
+                            cnt DESC, description
+               ) AS rn
+        FROM (
+            SELECT stock_code, description, COUNT(*) AS cnt
+            FROM clean_sales
+            GROUP BY stock_code, description
+        ) d
+    ) x
+    WHERE rn = 1
+""", small=True)
+
+# dim_customer: one row per known customer, plus an "unknown" member (key 0)
+# so sales with no customer_id still join and are never silently dropped.
+dim_customer = build("dim_customer", """
+    SELECT ROW_NUMBER() OVER (ORDER BY customer_id) AS customer_key,
+           customer_id,
+           MIN(CAST(invoice_ts AS DATE)) AS first_invoice_date,
+           MAX(CAST(invoice_ts AS DATE)) AS last_invoice_date,
+           false AS is_unknown
+    FROM clean_sales
+    WHERE customer_id IS NOT NULL
+    GROUP BY customer_id
+    UNION ALL
+    SELECT 0 AS customer_key,
+           CAST(NULL AS BIGINT) AS customer_id,
+           CAST(NULL AS DATE) AS first_invoice_date,
+           CAST(NULL AS DATE) AS last_invoice_date,
+           true AS is_unknown
+""", small=True)
+
+dim_country = build("dim_country", """
+    SELECT ROW_NUMBER() OVER (ORDER BY country) AS country_key,
+           country
+    FROM (SELECT DISTINCT COALESCE(country, 'Unknown') AS country FROM clean_sales) c
+""", small=True)
+
+# dim_date: a FULL calendar from first to last sale date, not just the days
+# that had sales, so reports can show days with zero sales.
+bounds = spark.sql(
+    "SELECT MIN(CAST(invoice_ts AS DATE)) AS mn, MAX(CAST(invoice_ts AS DATE)) AS mx FROM clean_sales"
+).first()
+dim_date = build("dim_date", f"""
+    SELECT CAST(date_format(full_date, 'yyyyMMdd') AS INT) AS date_key,
+           full_date,
+           year(full_date)                     AS year,
+           quarter(full_date)                  AS quarter,
+           month(full_date)                    AS month,
+           date_format(full_date, 'MMMM')      AS month_name,
+           day(full_date)                      AS day,
+           dayofweek(full_date)                AS day_of_week,
+           date_format(full_date, 'EEEE')      AS day_name,
+           dayofweek(full_date) IN (1, 7)      AS is_weekend
+    FROM (
+        SELECT explode(sequence(to_date('{bounds["mn"]}'), to_date('{bounds["mx"]}'), interval 1 day)) AS full_date
+    ) d
+""", small=True)
+
+# ---------------------------------------------------------------- 3. fact
+# Grain: one row per invoice line. Dimensions are small, so Spark can BROADCAST
+# them (send a copy to every executor) and avoid shuffling the large fact data.
+fact = spark.sql("""
+    SELECT c.invoice_no,                                        -- degenerate dimension
+           CAST(date_format(c.invoice_ts, 'yyyyMMdd') AS INT) AS date_key,
+           p.product_key,
+           COALESCE(cu.customer_key, 0)                       AS customer_key,
+           co.country_key,
+           c.quantity,
+           c.unit_price,
+           c.revenue,
+           c.is_cancellation,
+           c.invoice_ts,
+           c.invoice_year,
+           c.invoice_month
+    FROM clean_sales c
+    LEFT JOIN dim_product  p  ON c.stock_code = p.stock_code
+    LEFT JOIN dim_customer cu ON c.customer_id = cu.customer_id
+    LEFT JOIN dim_country  co ON COALESCE(c.country, 'Unknown') = co.country
+""").cache()
+
+# ------------------------------------------------- 4. quality checks (before writing)
+rows_fact = fact.count()
+null_keys = fact.agg(
+    F.sum(F.col("product_key").isNull().cast("int")).alias("product_key"),
+    F.sum(F.col("country_key").isNull().cast("int")).alias("country_key"),
+    F.sum(F.col("date_key").isNull().cast("int")).alias("date_key"),
+).first().asDict()
+null_keys = {k: int(v or 0) for k, v in null_keys.items()}
+
+revenue_clean = clean.agg(F.sum("revenue")).first()[0]
+revenue_fact = fact.agg(F.sum("revenue")).first()[0]
+
+metrics = {
+    "rows_clean": rows_clean,
+    "rows_fact": rows_fact,
+    "dim_product": dim_product.count(),
+    "dim_customer": dim_customer.count(),
+    "dim_country": dim_country.count(),
+    "dim_date": dim_date.count(),
+    "null_fact_keys": null_keys,
+    "revenue_clean": str(revenue_clean),
+    "revenue_fact": str(revenue_fact),
+}
+print(json.dumps({"message": "gold_job_metrics", **metrics}))
+
+if rows_fact != rows_clean:
+    # a join fanned out (duplicate dimension keys) or dropped rows
+    raise RuntimeError(f"Fact rows {rows_fact} != clean rows {rows_clean}")
+if any(v > 0 for v in null_keys.values()):
+    raise RuntimeError(f"Fact rows with unmatched dimension keys: {null_keys}")
+if revenue_clean != revenue_fact:
+    raise RuntimeError(f"Revenue mismatch: clean={revenue_clean} fact={revenue_fact}")
+
+# --------------------------------------------------------------- 5. write
+# overwrite = idempotent re-runs (needs s3:DeleteObject on the gold/ prefix)
+for name, df in [
+    ("dim_date", dim_date),
+    ("dim_product", dim_product),
+    ("dim_customer", dim_customer),
+    ("dim_country", dim_country),
+]:
+    df.write.mode("overwrite").parquet(gold + name + "/")
+
+(
+    fact.write.mode("overwrite")
+    .partitionBy("invoice_year", "invoice_month")
+    .parquet(gold + "fact_sales/")
+)
+
+written = spark.read.parquet(gold + "fact_sales/").count()
+if written != rows_fact:
+    raise RuntimeError(f"Write check failed: expected {rows_fact}, found {written}")
+
+print(json.dumps({"message": "gold_job_success", "fact_rows_written": written}))
+job.commit()
